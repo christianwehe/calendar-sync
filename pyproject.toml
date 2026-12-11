@@ -19,6 +19,7 @@ dependencies = [
     "python-dotenv>=1.0",
     "pypdf>=4.0",
     "tomli>=2.0; python_version < '3.11'",
+    "curl-cffi>=0.17.1",
 ]
 
 [project.optional-dependencies]

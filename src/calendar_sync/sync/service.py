@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Callable, Protocol
 
 from ..google_calendar.models import CalendarEvent
@@ -67,7 +68,10 @@ class SyncService:
     stored as a private extended property on each Google Calendar event
     (see :class:`calendar_sync.google_calendar.GoogleCalendarClient`).
     Events that disappear from SpielerPlus are deleted from Google
-    Calendar. Nothing is ever written back to SpielerPlus.
+    Calendar, except expired ones (already ended): SpielerPlus stops
+    listing those, so they are left alone as history. Expired events are
+    also never created or updated. Nothing is ever written back to
+    SpielerPlus.
 
     Both dependencies are accepted as :class:`typing.Protocol`-typed
     values so tests can pass lightweight fakes instead of real clients.
@@ -79,14 +83,17 @@ class SyncService:
         google_calendar: GoogleCalendarTarget,
         title_builder: TitleBuilder = default_title,
         description_builder: DescriptionBuilder = default_description,
+        now: Callable[[], datetime] = datetime.now,
     ):
         self._spielerplus = spielerplus
         self._google_calendar = google_calendar
         self._title_builder = title_builder
         self._description_builder = description_builder
+        self._now = now
 
     def sync(self) -> SyncResult:
-        sp_events = self._spielerplus.get_events()
+        now = self._now()
+        sp_events = [e for e in self._spielerplus.get_events() if e.end >= now]
         existing = self._google_calendar.list_managed_events()
 
         result = SyncResult()
@@ -116,7 +123,7 @@ class SyncService:
                 result.unchanged.append(desired.external_id)
 
         for external_id, current in existing.items():
-            if external_id not in seen:
+            if external_id not in seen and current.end >= now:
                 self._google_calendar.delete_event(current.google_id)
                 result.deleted.append(external_id)
 

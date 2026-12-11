@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 from datetime import date
 
-import requests
+from curl_cffi import requests as curl_requests
 
 from . import parser
 from .exceptions import AuthenticationError, ParseError, SpielerPlusError
@@ -40,11 +40,14 @@ _PARTICIPATION_VALUE = {
 # empty batch. SpielerPlus serves 5 events per batch.
 _MAX_EVENT_BATCHES = 100
 
-# spielerplus.de sits behind Cloudflare, which outright blocks requests
-# carrying the default `python-requests/x.y` User-Agent (fingerprinted as
-# a bot) with a 403 before any of our code runs. A realistic browser
-# User-Agent is enough to pass; sent unconditionally since there is no
-# legitimate reason to prefer identifying as a script here.
+# spielerplus.de sits behind Cloudflare, which blocks clients whose TLS
+# fingerprint is not a browser's (a bare 403) -- even with a browser
+# User-Agent. The default session therefore uses curl_cffi, which
+# impersonates a current Chrome's TLS/HTTP2 fingerprint and headers.
+_IMPERSONATE = "chrome"
+
+# Only applied to a caller-injected session (e.g. a plain
+# ``requests.Session`` in tests); the impersonating session sets its own.
 _DEFAULT_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -58,16 +61,20 @@ _DEFAULT_HEADERS = {
 class SpielerPlusClient:
     """A logged-in session against spielerplus.de.
 
-    Not thread-safe; each instance owns one ``requests.Session`` (and
+    Not thread-safe; each instance owns one HTTP session (and
     therefore one authenticated identity / active profile).
     """
 
-    def __init__(self, session: requests.Session | None = None, timeout: float = 30.0):
-        self._session = session or requests.Session()
-        # requests.Session() pre-populates headers with its own defaults
-        # (notably a "python-requests/x.y" User-Agent), so these must be
-        # applied with update(), not setdefault().
-        self._session.headers.update(_DEFAULT_HEADERS)
+    def __init__(self, session=None, timeout: float = 30.0):
+        if session is None:
+            session = curl_requests.Session(impersonate=_IMPERSONATE)
+            # The parser expects the German UI.
+            session.headers["Accept-Language"] = _DEFAULT_HEADERS["Accept-Language"]
+        else:
+            # requests.Session() pre-populates its own "python-requests"
+            # User-Agent, so these must overwrite (update), not setdefault.
+            session.headers.update(_DEFAULT_HEADERS)
+        self._session = session
         self._timeout = timeout
         self._logged_in = False
         self.teams: list[Team] = []
@@ -84,8 +91,8 @@ class SpielerPlusClient:
             LOGIN_URL,
             data={
                 "_csrf": csrf_token,
-                "LoginForm[email]": email,
-                "LoginForm[password]": password,
+                "username": email,
+                "password": password,
             },
         )
 
@@ -237,14 +244,28 @@ class SpielerPlusClient:
         if not self._logged_in:
             raise AuthenticationError("call login() before using the client")
 
-    def _get(self, url: str, **kwargs) -> requests.Response:
+    @staticmethod
+    def _check(response) -> None:
+        if response.status_code >= 400:
+            logger.error(
+                "%s %s -> %d (server=%s, cf-mitigated=%s); body starts: %.300r",
+                getattr(response.request, "method", "?"),
+                response.url,
+                response.status_code,
+                response.headers.get("server"),
+                response.headers.get("cf-mitigated"),
+                response.text,
+            )
+        response.raise_for_status()
+
+    def _get(self, url: str, **kwargs) :
         logger.debug("GET %s", url)
         response = self._session.get(url, timeout=self._timeout, **kwargs)
-        response.raise_for_status()
+        self._check(response)
         return response
 
-    def _post(self, url: str, **kwargs) -> requests.Response:
+    def _post(self, url: str, **kwargs) :
         logger.debug("POST %s", url)
         response = self._session.post(url, timeout=self._timeout, **kwargs)
-        response.raise_for_status()
+        self._check(response)
         return response

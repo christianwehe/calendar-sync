@@ -2,6 +2,7 @@ from datetime import date, datetime
 from urllib.parse import parse_qs
 
 import pytest
+import requests
 import responses
 
 from calendar_sync.spielerplus.client import (
@@ -23,21 +24,32 @@ from calendar_sync.spielerplus.exceptions import (
 from calendar_sync.spielerplus.models import Attendance, SpielerPlusEvent, Team
 
 
-def test_client_overrides_default_requests_user_agent():
-    # spielerplus.de sits behind Cloudflare, which returns a bare 403 for
-    # the default "python-requests/x.y" User-Agent before any of our
-    # request handling runs. A `requests.Session()` pre-populates that
-    # header itself, so the fix must *overwrite* it, not merely fill in
-    # a missing value (see SpielerPlusClient.__init__).
+def _client():
+    # `responses` mocks `requests`, so tests inject a plain requests.Session
+    # in place of the default curl_cffi (browser-impersonating) one.
+    return SpielerPlusClient(session=requests.Session())
+
+
+def test_default_session_impersonates_a_browser():
+    # spielerplus.de sits behind Cloudflare, which returns a bare 403 to
+    # clients without a browser TLS fingerprint, whatever their
+    # User-Agent. The default session must be a curl_cffi one.
+    from curl_cffi import requests as curl_requests
+
     client = SpielerPlusClient()
+    assert isinstance(client._session, curl_requests.Session)
+
+
+def test_injected_session_user_agent_is_overridden():
+    # A requests.Session pre-populates "python-requests/x.y"; it must be
+    # overwritten, not merely filled in.
+    client = _client()
     user_agent = client._session.headers["User-Agent"]
     assert not user_agent.startswith("python-requests")
     assert "Mozilla" in user_agent
 
 
 def test_client_does_not_clobber_a_caller_provided_session_object():
-    import requests
-
     session = requests.Session()
     client = SpielerPlusClient(session=session)
     assert client._session is session
@@ -48,7 +60,7 @@ def test_client_does_not_clobber_a_caller_provided_session_object():
 def test_login_skips_form_when_already_authenticated(load_fixture):
     responses.add(responses.GET, EVENTS_URL, body=load_fixture("events_page.html"))
 
-    client = SpielerPlusClient()
+    client = _client()
     client.login("me@example.com", "hunter2")
 
     assert client._logged_in is True
@@ -60,7 +72,7 @@ def test_login_submits_credentials_and_parses_teams(load_fixture):
     responses.add(responses.GET, EVENTS_URL, body=load_fixture("login_page.html"))
     responses.add(responses.POST, LOGIN_URL, body=load_fixture("team_selection_page.html"))
 
-    client = SpielerPlusClient()
+    client = _client()
     client.login("me@example.com", "hunter2")
 
     assert client._logged_in is True
@@ -69,8 +81,8 @@ def test_login_submits_credentials_and_parses_teams(load_fixture):
     login_request = responses.calls[1].request
     form = parse_qs(login_request.body)
     assert form["_csrf"] == ["test-csrf-token-abc123"]
-    assert form["LoginForm[email]"] == ["me@example.com"]
-    assert form["LoginForm[password]"] == ["hunter2"]
+    assert form["username"] == ["me@example.com"]
+    assert form["password"] == ["hunter2"]
 
 
 @responses.activate
@@ -78,25 +90,25 @@ def test_login_raises_when_credentials_are_rejected(load_fixture):
     responses.add(responses.GET, EVENTS_URL, body=load_fixture("login_page.html"))
     responses.add(responses.POST, LOGIN_URL, body=load_fixture("login_page.html"))
 
-    client = SpielerPlusClient()
+    client = _client()
     with pytest.raises(AuthenticationError):
         client.login("me@example.com", "wrong-password")
 
 
 def test_get_events_requires_login_first():
-    client = SpielerPlusClient()
+    client = _client()
     with pytest.raises(AuthenticationError):
         client.get_events()
 
 
 def test_switch_user_requires_login_first():
-    client = SpielerPlusClient()
+    client = _client()
     with pytest.raises(AuthenticationError):
         client.switch_user("1001")
 
 
 def test_set_attendance_requires_login_first():
-    client = SpielerPlusClient()
+    client = _client()
     event = SpielerPlusEvent(
         id="111",
         event_type="training",
@@ -137,7 +149,7 @@ def test_get_events_returns_parsed_events(load_fixture):
     responses.add(responses.GET, EVENTS_URL, body=load_fixture("events_page.html"))
     responses.add(responses.POST, MORE_EVENTS_URL, json=_more_events_body())
 
-    client = SpielerPlusClient()
+    client = _client()
     client.login("me@example.com", "hunter2")
     events = client.get_events()
 
@@ -155,7 +167,7 @@ def test_get_events_loads_further_batches_until_an_empty_one(load_fixture):
     responses.add(responses.POST, MORE_EVENTS_URL, json=_more_events_body("666"))
     responses.add(responses.POST, MORE_EVENTS_URL, json=_more_events_body())
 
-    client = SpielerPlusClient()
+    client = _client()
     client.login("me@example.com", "hunter2")
     events = client.get_events()
 
@@ -176,7 +188,7 @@ def test_get_events_drops_duplicates_across_batches(load_fixture):
     responses.add(responses.POST, MORE_EVENTS_URL, json=_more_events_body("111", "444"))
     responses.add(responses.POST, MORE_EVENTS_URL, json=_more_events_body())
 
-    client = SpielerPlusClient()
+    client = _client()
     client.login("me@example.com", "hunter2")
     events = client.get_events()
 
@@ -189,7 +201,7 @@ def test_get_events_raises_on_malformed_batch_response(load_fixture):
     responses.add(responses.GET, EVENTS_URL, body=load_fixture("events_page.html"))
     responses.add(responses.POST, MORE_EVENTS_URL, body=load_fixture("login_page.html"))
 
-    client = SpielerPlusClient()
+    client = _client()
     client.login("me@example.com", "hunter2")
     with pytest.raises(ParseError):
         client.get_events()
@@ -200,7 +212,7 @@ def test_switch_user_requests_expected_url(load_fixture):
     responses.add(responses.GET, EVENTS_URL, body=load_fixture("events_page.html"))
     responses.add(responses.GET, SWITCH_USER_URL, status=200)
 
-    client = SpielerPlusClient()
+    client = _client()
     client.login("me@example.com", "hunter2")
     client.switch_user("1001")
 
@@ -214,7 +226,7 @@ def test_set_attendance_posts_expected_form_fields(load_fixture):
     responses.add(responses.GET, EVENTS_URL, body=load_fixture("events_page.html"))
     responses.add(responses.POST, PARTICIPATION_URL, status=200)
 
-    client = SpielerPlusClient()
+    client = _client()
     client.login("me@example.com", "hunter2")
 
     event = SpielerPlusEvent(
@@ -242,7 +254,7 @@ def test_set_attendance_raises_on_unexpected_status(load_fixture):
     responses.add(responses.GET, EVENTS_URL, body=load_fixture("events_page.html"))
     responses.add(responses.POST, PARTICIPATION_URL, status=202)
 
-    client = SpielerPlusClient()
+    client = _client()
     client.login("me@example.com", "hunter2")
 
     event = SpielerPlusEvent(
@@ -261,7 +273,7 @@ def test_set_attendance_raises_on_unexpected_status(load_fixture):
 
 def _logged_in_client(load_fixture) -> SpielerPlusClient:
     responses.add(responses.GET, EVENTS_URL, body=load_fixture("events_page.html"))
-    client = SpielerPlusClient()
+    client = _client()
     client.login("me@example.com", "hunter2")
     return client
 
@@ -334,7 +346,7 @@ def test_get_participation_rejects_a_non_json_response(load_fixture):
 
 
 def test_new_methods_require_login():
-    client = SpielerPlusClient()
+    client = _client()
     with pytest.raises(AuthenticationError):
         client.get_members()
     with pytest.raises(AuthenticationError):

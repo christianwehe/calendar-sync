@@ -10,6 +10,13 @@ from calendar_sync.sync.service import (
 )
 
 
+NOW = datetime(2026, 7, 10, 12, 0)
+
+
+def _service(sp, gc, **kwargs):
+    return SyncService(sp, gc, now=lambda: NOW, **kwargs)
+
+
 class FakeSpielerPlus:
     def __init__(self, events):
         self._events = events
@@ -80,7 +87,7 @@ def test_sync_creates_events_missing_from_google_calendar():
     sp = FakeSpielerPlus([_sp_event(id="111"), _sp_event(id="222", event_type="match")])
     gc = FakeGoogleCalendar()
 
-    result = SyncService(sp, gc).sync()
+    result = _service(sp, gc).sync()
 
     assert set(result.created) == {"training-111", "match-222"}
     assert result.updated == []
@@ -92,7 +99,7 @@ def test_sync_applies_a_custom_title_builder_to_created_events():
     sp = FakeSpielerPlus([_sp_event(id="111")])
     gc = FakeGoogleCalendar()
 
-    SyncService(sp, gc, title_builder=prefixed_title_builder("U7")).sync()
+    _service(sp, gc, title_builder=prefixed_title_builder("U7")).sync()
 
     assert gc.created[0].title == "[U7] Training"
 
@@ -110,7 +117,7 @@ def test_sync_leaves_matching_events_untouched():
     )
     gc = FakeGoogleCalendar(existing={"training-111": existing})
 
-    result = SyncService(sp, gc).sync()
+    result = _service(sp, gc).sync()
 
     assert result.unchanged == ["training-111"]
     assert result.created == []
@@ -131,7 +138,7 @@ def test_sync_updates_events_whose_time_changed():
     )
     gc = FakeGoogleCalendar(existing={"training-111": stale})
 
-    result = SyncService(sp, gc).sync()
+    result = _service(sp, gc).sync()
 
     assert result.updated == ["training-111"]
     assert gc.updated[0].google_id == "g1"
@@ -144,16 +151,43 @@ def test_sync_deletes_events_no_longer_in_spielerplus():
         external_id="training-999",
         title="Old training",
         description="",
-        start=datetime(2026, 7, 1, 19, 0),
-        end=datetime(2026, 7, 1, 21, 0),
+        start=datetime(2026, 7, 20, 19, 0),
+        end=datetime(2026, 7, 20, 21, 0),
         google_id="g1",
     )
     gc = FakeGoogleCalendar(existing={"training-999": stale})
 
-    result = SyncService(sp, gc).sync()
+    result = _service(sp, gc).sync()
 
     assert result.deleted == ["training-999"]
     assert gc.deleted == ["g1"]
+
+
+def test_sync_keeps_expired_events_that_spielerplus_no_longer_lists():
+    expired = CalendarEvent(
+        external_id="training-1",
+        title="Past training",
+        description="",
+        start=datetime(2026, 7, 1, 19, 0),
+        end=datetime(2026, 7, 1, 21, 0),
+        google_id="g1",
+    )
+    gc = FakeGoogleCalendar(existing={"training-1": expired})
+
+    result = _service(FakeSpielerPlus([]), gc).sync()
+
+    assert result.deleted == []
+    assert gc.deleted == []
+
+
+def test_sync_ignores_expired_spielerplus_events():
+    past = _sp_event(id="1", start=datetime(2026, 7, 1, 19, 0), end=datetime(2026, 7, 1, 21, 0))
+    gc = FakeGoogleCalendar()
+
+    result = _service(FakeSpielerPlus([past]), gc).sync()
+
+    assert result.total == 0
+    assert gc.created == []
 
 
 def test_sync_handles_create_update_and_delete_together():
@@ -173,13 +207,13 @@ def test_sync_handles_create_update_and_delete_together():
         external_id="other-333",
         title="Gone",
         description="",
-        start=datetime(2026, 7, 1, 0, 0),
-        end=datetime(2026, 7, 1, 1, 0),
+        start=datetime(2026, 7, 20, 0, 0),
+        end=datetime(2026, 7, 20, 1, 0),
         google_id="g2",
     )
     gc = FakeGoogleCalendar(existing={"training-111": kept_existing, "other-333": removed_existing})
 
-    result = SyncService(sp, gc).sync()
+    result = _service(sp, gc).sync()
 
     assert result.created == ["match-222"]
     assert result.unchanged == ["training-111"]
